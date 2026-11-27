@@ -412,7 +412,6 @@ class PdfPageWidget(QWidget):
     def set_zoom(self, zoom: float) -> None:
         self._zoom = zoom
         self._update_fixed_size()
-        self._rendered_zoom = None
         for box in self._text_boxes.values():
             box.set_zoom(zoom)
         self.update()
@@ -427,14 +426,16 @@ class PdfPageWidget(QWidget):
         self._rendered_zoom = None
         self.update()
 
-    def ensure_rendered(self) -> None:
+    def needs_rerender(self) -> bool:
         dpr = float(self.devicePixelRatioF())
-        if (
-            self._pixmap is not None
-            and self._rendered_zoom == self._zoom
-            and self._rendered_dpr == dpr
-        ):
+        if self._pixmap is None or self._rendered_zoom is None or self._rendered_dpr != dpr:
+            return True
+        return abs(self._rendered_zoom - self._zoom) > 1e-3
+
+    def ensure_rendered(self) -> None:
+        if not self.needs_rerender():
             return
+        dpr = float(self.devicePixelRatioF())
         self._pixmap = self._engine.render_page(self.page_index, self._zoom, dpr)
         self._rendered_zoom = self._zoom
         self._rendered_dpr = dpr
@@ -525,7 +526,7 @@ class PdfPageWidget(QWidget):
             self.ensure_rendered()
 
         if self._pixmap is not None:
-            painter.drawPixmap(0, 0, self._pixmap)
+            painter.drawPixmap(self.rect(), self._pixmap)
         else:
             painter.fillRect(self.rect(), QColor("#ffffff"))
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from pathlib import Path
 from typing import List, Optional
@@ -193,6 +194,11 @@ class MiniPDFWindow(QMainWindow):
         self._size_indices = dict(DEFAULT_SIZE_INDEX)
         self.focus_mode = False
         self._current_page = 1
+
+        self._zoom_render_timer = QTimer(self)
+        self._zoom_render_timer.setSingleShot(True)
+        self._zoom_render_timer.setInterval(130)
+        self._zoom_render_timer.timeout.connect(self._on_zoom_settled)
 
         self._build_ui()
         self._sync_toolbar_state()
@@ -530,35 +536,69 @@ class MiniPDFWindow(QMainWindow):
 
     # -- Zoom & Scroll Management ------------------------------------------
 
-    def adjust_zoom(self, factor: float) -> None:
+    def adjust_zoom(
+        self,
+        factor: float,
+        anchor_vp: Optional[tuple[float, float]] = None,
+    ) -> None:
         if not self._page_widgets or factor <= 0:
             return
-        new_zoom = max(self.MIN_ZOOM, min(self.MAX_ZOOM, self.zoom * factor))
-        if abs(new_zoom - self.zoom) < 1e-4:
+        old_zoom = self.zoom
+        new_zoom = max(self.MIN_ZOOM, min(self.MAX_ZOOM, old_zoom * factor))
+        if abs(new_zoom - old_zoom) < 1e-4:
             return
 
+        vp = self.scroll_area.viewport()
         vbar = self.scroll_area.verticalScrollBar()
         hbar = self.scroll_area.horizontalScrollBar()
-        v_ratio = vbar.value() / max(1, vbar.maximum()) if vbar.maximum() > 0 else 0.0
-        h_ratio = hbar.value() / max(1, hbar.maximum()) if hbar.maximum() > 0 else 0.5
+
+        if anchor_vp is None:
+            ax, ay = vp.width() * 0.5, vp.height() * 0.5
+        else:
+            ax, ay = anchor_vp
+
+        # Preserve exact content point under the cursor/viewport anchor
+        content_x = hbar.value() + ax
+        content_y = vbar.value() + ay
+        top_pad = self.pages_layout.contentsMargins().top()
+        scale_ratio = new_zoom / old_zoom
 
         self.zoom = new_zoom
+
+        # Resize all pages smoothly using their cached pixmap (zero PyMuPDF lag)
+        self.pages_container.setUpdatesEnabled(False)
         for pw in self._page_widgets:
             pw.set_zoom(self.zoom)
-        self._refresh_all_cursors()
+        self.pages_layout.activate()
+        self.pages_container.adjustSize()
+        self.pages_container.setUpdatesEnabled(True)
 
-        QTimer.singleShot(0, lambda: self._restore_scroll_ratios(v_ratio, h_ratio))
+        # Immediately update scrollbars in the same frame (no 1-frame jump)
+        new_content_x = content_x * scale_ratio
+        new_content_y = top_pad + (content_y - top_pad) * scale_ratio
 
-    def _restore_scroll_ratios(self, v_ratio: float, h_ratio: float) -> None:
-        vbar = self.scroll_area.verticalScrollBar()
-        hbar = self.scroll_area.horizontalScrollBar()
-        vbar.setValue(int(round(v_ratio * vbar.maximum())))
-        hbar.setValue(int(round(h_ratio * hbar.maximum())))
+        vbar.blockSignals(True)
+        hbar.blockSignals(True)
+        hbar.setValue(int(round(new_content_x - ax)))
+        vbar.setValue(int(round(new_content_y - ay)))
+        vbar.blockSignals(False)
+        hbar.blockSignals(False)
+
+        self._update_page_counter()
+        self.pages_container.update()
+
+        # Debounce crisp HiDPI re-rendering until gesture settles
+        self._zoom_render_timer.start()
+
+    def _on_zoom_settled(self) -> None:
+        if self.active_tool == TOOL_ERASER:
+            self._refresh_all_cursors()
         self._render_visible_pages()
 
     def _on_scroll(self, _value: int) -> None:
         self._update_page_counter()
-        self._render_visible_pages()
+        if not self._zoom_render_timer.isActive():
+            self._render_visible_pages()
 
     def _update_page_counter(self) -> None:
         total = len(self._page_widgets)
@@ -599,8 +639,9 @@ class MiniPDFWindow(QMainWindow):
             top = pw.y()
             bottom = top + pw.height()
             if bottom >= vis_top and top <= vis_bottom:
-                pw.ensure_rendered()
-                pw.update()
+                if pw.needs_rerender():
+                    pw.ensure_rendered()
+                    pw.update()
             elif len(self._page_widgets) > 15:
                 pw.release_render_cache()
 
@@ -621,14 +662,17 @@ class MiniPDFWindow(QMainWindow):
             if etype == QEvent.Type.Wheel:
                 wheel_event: QWheelEvent = event  # type: ignore[assignment]
                 if wheel_event.modifiers() & Qt.KeyboardModifier.ControlModifier:
-                    delta_y = wheel_event.angleDelta().y()
-                    if delta_y == 0:
-                        delta_y = wheel_event.pixelDelta().y()
-                    if delta_y != 0:
-                        # Smooth scaling for both mouse wheel (120/step) and touchpad scroll
-                        steps = delta_y / 120.0
-                        factor = 1.12 ** steps
-                        self.adjust_zoom(factor)
+                    pixel_y = wheel_event.pixelDelta().y()
+                    angle_y = wheel_event.angleDelta().y()
+                    if pixel_y != 0:
+                        factor = math.exp(pixel_y * 0.0045)
+                    elif angle_y != 0:
+                        factor = math.exp(angle_y * 0.0012)
+                    else:
+                        factor = 1.0
+                    if abs(factor - 1.0) > 1e-4:
+                        pos = wheel_event.position()
+                        self.adjust_zoom(factor, (pos.x(), pos.y()))
                     return True
             elif etype == QEvent.Type.NativeGesture:
                 if self._handle_native_gesture(event):  # type: ignore[arg-type]
@@ -641,8 +685,9 @@ class MiniPDFWindow(QMainWindow):
     def _handle_native_gesture(self, event: QNativeGestureEvent) -> bool:
         if event.gestureType() == Qt.NativeGestureType.ZoomNativeGesture:
             val = float(event.value())
-            factor = max(0.5, min(2.0, 1.0 + val))
-            self.adjust_zoom(factor)
+            factor = max(0.7, min(1.4, math.exp(val)))
+            vp_pos = self.scroll_area.viewport().mapFromGlobal(event.globalPosition().toPoint())
+            self.adjust_zoom(factor, (float(vp_pos.x()), float(vp_pos.y())))
             event.accept()
             return True
         return False
