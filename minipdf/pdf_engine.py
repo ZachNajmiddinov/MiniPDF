@@ -155,7 +155,18 @@ class PdfEngine:
     def _get_words(self, page_index: int) -> List[tuple]:
         if page_index not in self._words_cache:
             assert self._doc is not None
-            words = self._doc[page_index].get_text("words")
+            page = self._doc[page_index]
+            raw_words = page.get_text("words")
+            rot = page.rotation % 360
+            if rot != 0:
+                rmat = page.rotation_matrix
+                words: List[tuple] = []
+                for w in raw_words:
+                    r = fitz.Rect(w[0], w[1], w[2], w[3]) * rmat
+                    r.normalize()
+                    words.append((r.x0, r.y0, r.x1, r.y1, w[4], w[5], w[6], w[7]))
+            else:
+                words = list(raw_words)
             # Sort in reading order: block_no, line_no, word_no
             words.sort(key=lambda w: (w[5], w[6], w[7]))
             self._words_cache[page_index] = words
@@ -221,26 +232,27 @@ class PdfEngine:
         if not selected:
             return []
 
-        # Merge words on the same line into clean continuous highlight boxes
+        # Merge words on the same visual line into clean continuous highlight boxes
         merged: List[List[float]] = []
         last_line_key: Optional[Tuple[int, int]] = None
 
         for w in selected:
             x0, y0, x1, y1 = float(w[0]), float(w[1]), float(w[2]), float(w[3])
             line_key = (int(w[5]), int(w[6]))
-            if (
-                merged
-                and last_line_key == line_key
-                and x0 <= merged[-1][2] + 24.0
-            ):
+            if merged and last_line_key == line_key:
                 cur = merged[-1]
-                cur[0] = min(cur[0], x0)
-                cur[1] = min(cur[1], y0)
-                cur[2] = max(cur[2], x1)
-                cur[3] = max(cur[3], y1)
-            else:
-                merged.append([x0, y0, x1, y1])
-                last_line_key = line_key
+                cur_h = max(1.0, cur[3] - cur[1])
+                w_h = max(1.0, y1 - y0)
+                same_y = abs(((cur[1] + cur[3]) * 0.5) - ((y0 + y1) * 0.5)) <= max(cur_h, w_h) * 0.65
+                close_x = x0 <= cur[2] + 28.0 and x1 >= cur[0] - 28.0
+                if same_y and close_x:
+                    cur[0] = min(cur[0], x0)
+                    cur[1] = min(cur[1], y0)
+                    cur[2] = max(cur[2], x1)
+                    cur[3] = max(cur[3], y1)
+                    continue
+            merged.append([x0, y0, x1, y1])
+            last_line_key = line_key
 
         # Slight vertical padding for crisp visual highlight
         return [(r[0] - 1.0, r[1] - 0.5, r[2] + 1.0, r[3] + 0.5) for r in merged]
@@ -260,6 +272,8 @@ class PdfEngine:
                 continue
             page = self._doc[page_idx]
             page.wrap_contents()
+            derot = page.derotation_matrix
+            text_rot = page.rotation % 360
 
             for ann in anns:
                 if isinstance(ann, HighlightAnnotation):
@@ -268,7 +282,9 @@ class PdfEngine:
                     rgb = self._hex_to_rgb_float(ann.color_hex)
                     shape = page.new_shape()
                     for rx0, ry0, rx1, ry1 in ann.rects:
-                        shape.draw_rect(fitz.Rect(rx0, ry0, rx1, ry1))
+                        r = fitz.Rect(rx0, ry0, rx1, ry1) * derot
+                        r.normalize()
+                        shape.draw_rect(r)
                     shape.finish(
                         color=None,
                         fill=rgb,
@@ -281,7 +297,7 @@ class PdfEngine:
                         continue
                     rgb = self._hex_to_rgb_float(ann.color_hex)
                     shape = page.new_shape()
-                    pts = [fitz.Point(x, y) for x, y in ann.points]
+                    pts = [fitz.Point(x, y) * derot for x, y in ann.points]
                     if len(pts) == 1:
                         shape.draw_circle(pts[0], max(0.5, ann.width / 2.0))
                         shape.finish(color=rgb, fill=rgb)
@@ -304,12 +320,14 @@ class PdfEngine:
                     line_height = ann.font_size * 1.25
                     for i, line in enumerate(lines):
                         baseline_y = ann.y + ann.font_size * 0.9 + i * line_height
+                        pt = fitz.Point(ann.x + 2.0, baseline_y) * derot
                         page.insert_text(
-                            fitz.Point(ann.x + 2.0, baseline_y),
+                            pt,
                             line,
                             fontsize=ann.font_size,
                             fontname="helv",
                             color=rgb,
+                            rotate=text_rot,
                             overlay=True,
                         )
 
