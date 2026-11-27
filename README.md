@@ -32,7 +32,7 @@ Ultra-minimalist native Linux PDF annotator with single-key hotkeys and `F11` Fo
 ## Quick Install
 
 ```bash
-git clone https://github.com/ZachNajmiddinov/minipdf.git && cd minipdf && ./install.sh --set-default
+git clone https://github.com/ZachNajmiddinov/MiniPDF.git && cd MiniPDF && ./install.sh --set-default
 ```
 
 Omit `--set-default` if you prefer not to change your default PDF viewer.
