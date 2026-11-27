@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "minipdf"
+version = "0.2.0"
+description = "Ultra-minimalist native Linux PDF annotator with single-key hotkeys and Focus Mode"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Zafarbek Najmiddinov" }]
+requires-python = ">=3.10"
+dependencies = [
+    "PySide6>=6.6.0",
+    "PyMuPDF>=1.24.0",
+]
+
+[project.scripts]
+minipdf = "minipdf.main:main"
+
+[tool.setuptools.packages.find]
+include = ["minipdf*"]
+
+[tool.setuptools.package-data]
+minipdf = ["assets/*.svg"]
