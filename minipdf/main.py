@@ -329,16 +329,7 @@ class MiniPDFWindow(QMainWindow):
     # -- Dirty State & Window Title ----------------------------------------
 
     def has_unsaved_changes(self) -> bool:
-        if not self._dirty:
-            return False
-        for pw in self._page_widgets:
-            for ann in pw.annotations:
-                if isinstance(ann, TextAnnotation):
-                    if ann.text.strip():
-                        return True
-                else:
-                    return True
-        return False
+        return self._dirty
 
     def _set_dirty(self, dirty: bool) -> None:
         self._dirty = dirty
@@ -399,12 +390,15 @@ class MiniPDFWindow(QMainWindow):
         for i in range(self._engine.page_count):
             pw = PdfPageWidget(self._engine, i, self, self.pages_container)
             pw.update_cursor(self.active_tool, self.active_color_hex, self.active_size)
+            for ann in self._engine.loaded_annotations.get(i, []):
+                pw.add_annotation_programmatic(ann)
             pw.annotation_added.connect(self._on_annotation_added)
             pw.annotation_removed.connect(self._on_annotation_removed)
             pw.dirty_changed.connect(self._on_dirty_changed)
             self.pages_layout.addWidget(pw, 0, Qt.AlignmentFlag.AlignHCenter)
             self._page_widgets.append(pw)
 
+        self._set_dirty(False)
         self._current_page = 1
         self.scroll_area.verticalScrollBar().setValue(0)
         self._update_window_title()
@@ -434,12 +428,7 @@ class MiniPDFWindow(QMainWindow):
             self._show_status_badge(f"Save error: {exc}")
             return False
 
-        self._undo_stack.clear()
-        for pw in self._page_widgets:
-            pw.clear_all_annotations()
-            pw.invalidate_render()
         self._set_dirty(False)
-        self._render_visible_pages()
         self._show_status_badge("Saved")
         return True
 

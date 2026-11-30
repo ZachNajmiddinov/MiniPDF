@@ -10,7 +10,7 @@ Ultra-minimalist native Linux PDF annotator with single-key hotkeys and `F11` Fo
 - **Eraser (`E`)** — Click or sweep to erase strokes, highlights, or text boxes with full undo support.
 - **`F11` Focus Mode** — Borderless fullscreen with zero permanent chrome; a 1-second corner badge confirms tool/color switches.
 - **Touchpad & Scroll Zoom** — Smooth touchpad pinch-to-zoom (`ZoomNativeGesture` / `QPinchGesture`) and `Ctrl+Scroll`.
-- **Atomic Zero-Rotation Flattened Saving (`Ctrl+S`)** — Burns vector annotations directly into the PDF safely via atomic temp-file replacement, with an unsaved-changes prompt on exit.
+- **Persistent Native PDF Saving (`Ctrl+S`)** — Saves highlights, strokes, and text as standard PDF annotations (visible in every PDF viewer) while staying fully editable, movable, resizable, and erasable whenever you reopen the file in MiniPDF. Atomic temp-file replacement + unsaved-changes exit prompt.
 
 ## Keyboard Shortcuts
 

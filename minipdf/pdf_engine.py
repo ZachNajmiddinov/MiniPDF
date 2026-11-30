@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 from dataclasses import dataclass, field
@@ -96,10 +97,14 @@ class UndoAction:
 class PdfEngine:
     """Encapsulates PyMuPDF document I/O, HiDPI rendering, and text selection."""
 
+    ANNOT_TITLE = "MiniPDF"
+    SUBJECT_PREFIX = "minipdf:"
+
     def __init__(self) -> None:
         self._doc: Optional[fitz.Document] = None
         self._path: Optional[Path] = None
         self._words_cache: Dict[int, List[tuple]] = {}
+        self.loaded_annotations: Dict[int, List[object]] = {}
 
     @property
     def is_open(self) -> bool:
@@ -120,12 +125,84 @@ class PdfEngine:
         self._doc = doc
         self._path = resolved
         self._words_cache.clear()
+        self.loaded_annotations = self._extract_and_strip_minipdf_annots()
 
     def close(self) -> None:
         if self._doc is not None:
             self._doc.close()
             self._doc = None
         self._words_cache.clear()
+        self.loaded_annotations.clear()
+
+    def _extract_and_strip_minipdf_annots(self) -> Dict[int, List[object]]:
+        """Load saved MiniPDF annotations and remove them in-memory to avoid double rendering."""
+        result: Dict[int, List[object]] = {}
+        if self._doc is None:
+            return result
+
+        for page_idx in range(len(self._doc)):
+            page = self._doc[page_idx]
+            to_delete = []
+            page_anns: List[object] = []
+
+            for annot in page.annots() or []:
+                info = annot.info or {}
+                if info.get("title") != self.ANNOT_TITLE:
+                    continue
+                subject = info.get("subject", "")
+                if not subject.startswith(self.SUBJECT_PREFIX):
+                    continue
+                try:
+                    data = json.loads(subject[len(self.SUBJECT_PREFIX):])
+                except Exception:
+                    continue
+
+                kind = data.get("type")
+                if kind == "highlight":
+                    rects = [tuple(float(v) for v in r) for r in data.get("rects", [])]
+                    if rects:
+                        page_anns.append(
+                            HighlightAnnotation(
+                                page_index=page_idx,
+                                color_hex=str(data.get("color", "#facc15")),
+                                rects=rects,  # type: ignore[arg-type]
+                            )
+                        )
+                        to_delete.append(annot)
+                elif kind == "stroke":
+                    pts = [(float(p[0]), float(p[1])) for p in data.get("points", [])]
+                    if pts:
+                        page_anns.append(
+                            StrokeAnnotation(
+                                page_index=page_idx,
+                                color_hex=str(data.get("color", "#ef4444")),
+                                width=float(data.get("width", 2.5)),
+                                points=pts,
+                            )
+                        )
+                        to_delete.append(annot)
+                elif kind == "text":
+                    text = str(data.get("text", ""))
+                    if text.strip():
+                        page_anns.append(
+                            TextAnnotation(
+                                page_index=page_idx,
+                                x=float(data.get("x", 0.0)),
+                                y=float(data.get("y", 0.0)),
+                                text=text,
+                                color_hex=str(data.get("color", "#3b82f6")),
+                                font_size=float(data.get("font_size", 14.0)),
+                                width=float(data.get("width", 160.0)),
+                            )
+                        )
+                        to_delete.append(annot)
+
+            for annot in to_delete:
+                page.delete_annot(annot)
+            if page_anns:
+                result[page_idx] = page_anns
+
+        return result
 
     def page_size(self, page_index: int) -> Tuple[float, float]:
         assert self._doc is not None
@@ -257,21 +334,26 @@ class PdfEngine:
         # Slight vertical padding for crisp visual highlight
         return [(r[0] - 1.0, r[1] - 0.5, r[2] + 1.0, r[3] + 0.5) for r in merged]
 
-    # -- Atomic Zero-Rotation Flattened Save -------------------------------
+    # -- Atomic Zero-Rotation Persistent Annotation Save -------------------
 
     def save_atomic(
         self,
         annotations_by_page: Sequence[Sequence[object]],
     ) -> None:
-        """Flatten all annotations into the PDF and atomically replace the file."""
+        """Persist annotations as native PDF annotations and atomically replace the file."""
         if self._doc is None or self._path is None:
             return
 
         for page_idx, anns in enumerate(annotations_by_page):
+            page = self._doc[page_idx]
+            # Remove any existing MiniPDF annotations on this page before rewriting
+            for existing in list(page.annots() or []):
+                if (existing.info or {}).get("title") == self.ANNOT_TITLE:
+                    page.delete_annot(existing)
+
             if not anns:
                 continue
-            page = self._doc[page_idx]
-            page.wrap_contents()
+
             derot = page.derotation_matrix
             text_rot = page.rotation % 360
 
@@ -280,56 +362,85 @@ class PdfEngine:
                     if not ann.rects:
                         continue
                     rgb = self._hex_to_rgb_float(ann.color_hex)
-                    shape = page.new_shape()
+                    quads = []
                     for rx0, ry0, rx1, ry1 in ann.rects:
                         r = fitz.Rect(rx0, ry0, rx1, ry1) * derot
                         r.normalize()
-                        shape.draw_rect(r)
-                    shape.finish(
-                        color=None,
-                        fill=rgb,
-                        fill_opacity=0.36,
+                        quads.append(r.quad)
+                    annot = page.add_highlight_annot(quads)
+                    annot.set_colors(stroke=rgb)
+                    annot.set_opacity(0.36)
+                    payload = {
+                        "type": "highlight",
+                        "color": ann.color_hex,
+                        "rects": [[round(v, 2) for v in r] for r in ann.rects],
+                    }
+                    annot.set_info(
+                        title=self.ANNOT_TITLE,
+                        subject=self.SUBJECT_PREFIX + json.dumps(payload, separators=(",", ":")),
                     )
-                    shape.commit(overlay=True)
+                    annot.update()
 
                 elif isinstance(ann, StrokeAnnotation):
                     if not ann.points:
                         continue
                     rgb = self._hex_to_rgb_float(ann.color_hex)
-                    shape = page.new_shape()
-                    pts = [fitz.Point(x, y) * derot for x, y in ann.points]
-                    if len(pts) == 1:
-                        shape.draw_circle(pts[0], max(0.5, ann.width / 2.0))
-                        shape.finish(color=rgb, fill=rgb)
-                    else:
-                        shape.draw_polyline(pts)
-                        shape.finish(
-                            color=rgb,
-                            width=ann.width,
-                            lineCap=1,
-                            lineJoin=1,
-                        )
-                    shape.commit(overlay=True)
+                    derot_pts = [fitz.Point(x, y) * derot for x, y in ann.points]
+                    ink_pts = [(float(p.x), float(p.y)) for p in derot_pts]
+                    if len(ink_pts) == 1:
+                        x0, y0 = ink_pts[0]
+                        ink_pts.append((x0 + 0.5, y0 + 0.5))
+                    annot = page.add_ink_annot([ink_pts])
+                    annot.set_colors(stroke=rgb)
+                    annot.set_border(width=max(0.5, float(ann.width)))
+                    annot.set_opacity(0.96)
+                    payload = {
+                        "type": "stroke",
+                        "color": ann.color_hex,
+                        "width": round(float(ann.width), 2),
+                        "points": [[round(x, 2), round(y, 2)] for x, y in ann.points],
+                    }
+                    annot.set_info(
+                        title=self.ANNOT_TITLE,
+                        subject=self.SUBJECT_PREFIX + json.dumps(payload, separators=(",", ":")),
+                    )
+                    annot.update()
 
                 elif isinstance(ann, TextAnnotation):
                     text = ann.text.strip()
                     if not text:
                         continue
                     rgb = self._hex_to_rgb_float(ann.color_hex)
-                    lines = text.splitlines()
-                    line_height = ann.font_size * 1.25
-                    for i, line in enumerate(lines):
-                        baseline_y = ann.y + ann.font_size * 0.9 + i * line_height
-                        pt = fitz.Point(ann.x + 2.0, baseline_y) * derot
-                        page.insert_text(
-                            pt,
-                            line,
-                            fontsize=ann.font_size,
-                            fontname="helv",
-                            color=rgb,
-                            rotate=text_rot,
-                            overlay=True,
-                        )
+                    lines = text.splitlines() or [text]
+                    box_w = max(float(ann.width), max(len(l) for l in lines) * ann.font_size * 0.65 + 16.0)
+                    box_h = max(ann.font_size * 1.6, len(lines) * ann.font_size * 1.35 + 8.0)
+                    vis_rect = fitz.Rect(ann.x, ann.y, ann.x + box_w, ann.y + box_h)
+                    pdf_rect = vis_rect * derot
+                    pdf_rect.normalize()
+                    annot = page.add_freetext_annot(
+                        pdf_rect,
+                        text,
+                        fontsize=float(ann.font_size),
+                        fontname="helv",
+                        text_color=rgb,
+                        fill_color=None,
+                        border_color=None,
+                        rotate=text_rot,
+                    )
+                    payload = {
+                        "type": "text",
+                        "x": round(float(ann.x), 2),
+                        "y": round(float(ann.y), 2),
+                        "text": text,
+                        "color": ann.color_hex,
+                        "font_size": round(float(ann.font_size), 2),
+                        "width": round(float(ann.width), 2),
+                    }
+                    annot.set_info(
+                        title=self.ANNOT_TITLE,
+                        subject=self.SUBJECT_PREFIX + json.dumps(payload, separators=(",", ":")),
+                    )
+                    annot.update()
 
         tmp_fd, tmp_name = tempfile.mkstemp(
             suffix=".pdf",
@@ -343,11 +454,14 @@ class PdfEngine:
             os.replace(tmp_name, self._path)
             self._doc = fitz.open(str(self._path))
             self._words_cache.clear()
+            # Keep in-memory base PDF clean so live editable overlays remain interactive
+            self.loaded_annotations = self._extract_and_strip_minipdf_annots()
         except Exception:
             if os.path.exists(tmp_name):
                 os.remove(tmp_name)
             if self._doc is None and self._path.exists():
                 self._doc = fitz.open(str(self._path))
+                self.loaded_annotations = self._extract_and_strip_minipdf_annots()
             raise
 
     @staticmethod
